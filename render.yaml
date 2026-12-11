@@ -1,0 +1,26 @@
+databases:
+  - name: qualix-db
+    plan: free
+    databaseName: qualix
+    user: qualix
+
+services:
+  - type: web
+    name: qualix-bot
+    env: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python keepalive.py"
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: GUILD_ID
+        sync: false
+      - key: HOST_ROLE_IDS
+        sync: false
+      - key: PING_ROLE_ID
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: qualix-db
+          property: connectionString
