@@ -6,8 +6,9 @@ from discord.ext import commands, tasks
 
 import config
 import db
+import theme
 from views import (
-    HostTryoutModal, DashboardView, dashboard_embed, is_host,
+    HostTryoutModal, DashboardView, AnnouncementView, dashboard_embed, announcement_embed, is_host,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -36,12 +37,20 @@ class Qualix(commands.Bot):
         await self._reattach_persistent_dashboards()
 
     async def _reattach_persistent_dashboards(self):
-        """Re-register button callbacks for dashboards of sessions that are
-        still live, so Join/Update/Close keep working after a restart."""
-        rows = await db.pool().fetch("SELECT id FROM tryouts WHERE status = 'live'")
-        for row in rows:
+        """Re-register button callbacks after a restart: live dashboards
+        (Join/Update/Close) and still-scheduled announcements (Cancel)."""
+        live_rows = await db.pool().fetch("SELECT id FROM tryouts WHERE status = 'live'")
+        for row in live_rows:
             self.add_view(DashboardView(self, row["id"]))
-        log.info("Reattached %d live dashboard view(s).", len(rows))
+
+        scheduled_rows = await db.pool().fetch("SELECT id FROM tryouts WHERE status = 'scheduled'")
+        for row in scheduled_rows:
+            self.add_view(AnnouncementView(self, row["id"]))
+
+        log.info(
+            "Reattached %d live dashboard view(s), %d scheduled announcement view(s).",
+            len(live_rows), len(scheduled_rows),
+        )
 
     # ── dashboard lifecycle ─────────────────────────────────────────
 
@@ -57,16 +66,35 @@ class Qualix(commands.Bot):
 
         ping_text = f"<@&{config.PING_ROLE_ID}>" if config.PING_ROLE_ID else "@everyone"
         allowed = discord.AllowedMentions(everyone=True, roles=True)
-        await pings_channel.send(
-            content=f"{ping_text} Tryout session **#{tryout['session_number']}** is now live!",
-            allowed_mentions=allowed,
-        )
-
         participants = await db.get_participants(tryout_id)
         embed = dashboard_embed(tryout, participants, guild)
         view = DashboardView(self, tryout_id)
-        msg = await pings_channel.send(embed=embed, view=view)
+
+        async with pings_channel.typing():
+            await pings_channel.send(
+                content=f"{ping_text} Tryout session **#{tryout['session_number']}** is now live!",
+                allowed_mentions=allowed,
+            )
+            msg = await pings_channel.send(embed=embed, view=view)
         await db.set_tryout_message_ids(tryout_id, pings=msg.id)
+
+        await self._lock_announcement_cancel_button(tryout_id, guild)
+
+    async def _lock_announcement_cancel_button(self, tryout_id: int, guild: discord.Guild):
+        """Called once a session goes live — disables Cancel on the original
+        tryout-anncs message and flips its embed to the live state."""
+        tryout = await db.get_tryout(tryout_id)
+        if tryout["anncs_message_id"] is None:
+            return
+        anncs_channel = discord.utils.get(guild.text_channels, name=config.ANNOUNCE_CHANNEL)
+        try:
+            msg = await anncs_channel.fetch_message(tryout["anncs_message_id"])
+        except discord.NotFound:
+            return
+        host = guild.get_member(tryout["host_id"])
+        if host is None:
+            return
+        await msg.edit(embed=announcement_embed(tryout, host), view=AnnouncementView(self, tryout_id, disabled=True))
 
     async def refresh_dashboard_message(self, tryout_id: int, guild: discord.Guild):
         tryout = await db.get_tryout(tryout_id)
@@ -120,7 +148,8 @@ bot = Qualix()
 async def host_tryout(interaction: discord.Interaction):
     if not is_host(interaction.user):
         await interaction.response.send_message(
-            "Only tryout hosts or higher roles can host a tryout.", ephemeral=True
+            embed=theme.mini_embed("Only tryout hosts or higher roles can host a tryout.", theme.COLOR_ERROR),
+            ephemeral=True,
         )
         return
     await interaction.response.send_modal(HostTryoutModal(bot))
@@ -131,18 +160,26 @@ async def host_tryout(interaction: discord.Interaction):
 async def update_server_link(interaction: discord.Interaction, session_number: int, link: str):
     if not is_host(interaction.user):
         await interaction.response.send_message(
-            "Only tryout hosts or higher roles can edit the server link.", ephemeral=True
+            embed=theme.mini_embed("Only tryout hosts or higher roles can edit the server link.", theme.COLOR_ERROR),
+            ephemeral=True,
         )
         return
     row = await db.pool().fetchrow(
         "SELECT * FROM tryouts WHERE session_number = $1 ORDER BY id DESC LIMIT 1", session_number
     )
     if row is None:
-        await interaction.response.send_message("No tryout with that session number.", ephemeral=True)
+        await interaction.response.send_message(
+            embed=theme.mini_embed("No tryout with that session number.", theme.COLOR_WARN), ephemeral=True
+        )
         return
     await db.update_tryout_link(row["id"], link)
     await bot.refresh_dashboard_message(row["id"], interaction.guild)
-    await interaction.response.send_message(f"✅ Private server link updated for session #{session_number}.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=theme.mini_embed(
+            f"Private server link updated for **Session №{session_number:03d}**.", theme.COLOR_OK
+        ),
+        ephemeral=True,
+    )
 
 
 def main():
